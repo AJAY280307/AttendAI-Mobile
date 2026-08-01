@@ -1,0 +1,6 @@
+{
+  "name": "AttendAI",
+  "description": "AI-Powered Smart Classroom Attendance Management System with live proxy detection, classroom engagement analytics, and automated reporting.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
