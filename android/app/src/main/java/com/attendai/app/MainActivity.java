@@ -7,6 +7,7 @@ public class MainActivity extends BridgeActivity {
     @Override
     public void onCreate(Bundle savedInstanceState) {
         registerPlugin(WifiVerifierPlugin.class);
+        registerPlugin(CameraPlugin.class);
         super.onCreate(savedInstanceState);
     }
 }

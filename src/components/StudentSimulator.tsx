@@ -2,7 +2,7 @@ import React, { useState, useEffect, useRef } from "react";
 import { Student, Session, AuditLog } from "../types";
 import { Wifi, Camera, Eye, AlertTriangle, CheckCircle, RefreshCw, Smartphone, UserCheck, ShieldCheck } from "lucide-react";
 import { Capacitor } from "@capacitor/core";
-import { CameraPreview, CameraPreviewOptions, CameraPreviewPictureOptions } from '@capacitor-community/camera-preview';
+import { CameraService } from '../CameraService';
 import { FaceDetection } from '@capacitor-mlkit/face-detection';
 import { Filesystem, Directory } from '@capacitor/filesystem';
 import WifiVerifier from "../plugins/WifiVerifier";
@@ -54,9 +54,12 @@ export const StudentSimulator: React.FC<StudentSimulatorProps> = ({
 
   useEffect(() => {
     return () => {
-      if (detectionIntervalRef.current) clearInterval(detectionIntervalRef.current);
+      if (detectionIntervalRef.current) {
+        if (typeof detectionIntervalRef.current === 'number') clearInterval(detectionIntervalRef.current);
+        else if (detectionIntervalRef.current.remove) detectionIntervalRef.current.remove();
+      }
       if (Capacitor.isNativePlatform()) {
-        CameraPreview.stop().catch(() => {});
+        CameraService.stop().catch(() => {});
       }
     };
   }, []);
@@ -185,108 +188,376 @@ export const StudentSimulator: React.FC<StudentSimulatorProps> = ({
   };
 
   const detectionIntervalRef = useRef<any>(null);
+  const autoCaptureTriggeredRef = useRef(false);
+
+  const blinkStateRef = useRef<'WAITING_FOR_OPEN' | 'OPEN' | 'CLOSED' | 'VERIFIED'>('WAITING_FOR_OPEN');
+  const blinkVerifiedRef = useRef(false);
+  const BLINK_OPEN_THRESHOLD = 0.70;
+  const BLINK_CLOSED_THRESHOLD = 0.30;
+
+  const resetBlinkState = () => {
+    if (blinkStateRef.current !== 'WAITING_FOR_OPEN') {
+      console.log("[BLINK] STATE RESET");
+    }
+    blinkStateRef.current = 'WAITING_FOR_OPEN';
+    blinkVerifiedRef.current = false;
+  };
+
+  const handleValidFace = (face: any) => {
+    setFaceDetected(true);
+
+    if (blinkVerifiedRef.current) {
+      setFaceStatus("Blink Verified");
+      return;
+    }
+
+    const leftEye = face.leftEyeOpenProbability;
+    const rightEye = face.rightEyeOpenProbability;
+
+    console.log(`[BLINK] left=${leftEye} right=${rightEye} state=${blinkStateRef.current}`);
+
+    if (leftEye == null || rightEye == null) {
+      setFaceStatus(blinkStateRef.current === 'CLOSED' ? "Opening Eyes..." : "Please Blink");
+      return;
+    }
+
+    const bothEyesOpen = leftEye >= BLINK_OPEN_THRESHOLD && rightEye >= BLINK_OPEN_THRESHOLD;
+    const bothEyesClosed = leftEye <= BLINK_CLOSED_THRESHOLD && rightEye <= BLINK_CLOSED_THRESHOLD;
+
+    if (bothEyesOpen) {
+      console.log("[BLINK] BOTH EYES OPEN");
+    } else if (bothEyesClosed) {
+      console.log("[BLINK] BOTH EYES CLOSED");
+    }
+
+    const prevState = blinkStateRef.current;
+
+    if (blinkStateRef.current === 'WAITING_FOR_OPEN') {
+      if (bothEyesOpen) {
+        blinkStateRef.current = 'OPEN';
+      }
+    } else if (blinkStateRef.current === 'OPEN') {
+      if (bothEyesClosed) {
+        blinkStateRef.current = 'CLOSED';
+      }
+    } else if (blinkStateRef.current === 'CLOSED') {
+      if (bothEyesOpen) {
+        blinkStateRef.current = 'VERIFIED';
+        blinkVerifiedRef.current = true;
+      }
+    }
+
+    if (prevState !== blinkStateRef.current) {
+      console.log(`[BLINK] State changed to ${blinkStateRef.current}`);
+    }
+
+    if (blinkStateRef.current === 'VERIFIED') {
+      console.log("[BLINK] BLINK VERIFIED");
+      setFaceStatus("Blink Verified");
+
+      if (!autoCaptureTriggeredRef.current) {
+        autoCaptureTriggeredRef.current = true;
+        console.log("[AUTO-CAPTURE-1] Blink verified - automatic capture triggered");
+
+        if (detectionIntervalRef.current) {
+          if (typeof detectionIntervalRef.current === 'number') {
+            clearInterval(detectionIntervalRef.current);
+          } else if (detectionIntervalRef.current.remove) {
+            detectionIntervalRef.current.remove();
+          }
+          detectionIntervalRef.current = null;
+        }
+
+        setIsDetecting(false);
+
+        setTimeout(async () => {
+          try {
+            console.log("[AUTO-CAPTURE-2] Calling captureImageFromPreview()");
+            await captureImageFromPreview();
+            console.log("[AUTO-CAPTURE-3] Automatic capture completed");
+          } catch (captureError) {
+            console.error("[AUTO-CAPTURE-ERROR] Automatic capture failed", captureError);
+            autoCaptureTriggeredRef.current = false;
+            setMessage({
+              type: "error",
+              text: "Automatic face capture failed. Please try again."
+            });
+          }
+        }, 500);
+      }
+    } else if (blinkStateRef.current === 'CLOSED') {
+      setFaceStatus("Opening Eyes...");
+    } else {
+      setFaceStatus("Please Blink");
+    }
+  };
 
   const startFaceDetectionLoop = async () => {
-    setFaceStatus("Searching for Face...");
+    autoCaptureTriggeredRef.current = false;
+    setFaceStatus("Searching...");
     setFaceDetected(false);
     
-    detectionIntervalRef.current = setInterval(async () => {
-      try {
-        const pictureOpts: CameraPreviewPictureOptions = { quality: 30 };
-        const result = await CameraPreview.captureSample(pictureOpts);
-        
-        const fileName = 'temp_frame.jpg';
-        const savedFile = await Filesystem.writeFile({
-          path: fileName,
-          data: result.value,
-          directory: Directory.Cache
-        });
+    console.log("[LISTENER-1] startFaceDetectionLoop called");
 
-        const uri = savedFile.uri;
-        
-        const detectResult = await FaceDetection.processImage({
-          path: uri,
-          performanceMode: 1, // FAST
-        });
+    if (detectionIntervalRef.current) {
+      if (typeof detectionIntervalRef.current === 'number') {
+        clearInterval(detectionIntervalRef.current);
+      } else if (detectionIntervalRef.current.remove) {
+        detectionIntervalRef.current.remove();
+      }
+      detectionIntervalRef.current = null;
+    }
+
+    console.log("[LISTENER-2] Registering onFrameAnalyzed listener");
+
+    detectionIntervalRef.current = await CameraService.addListener('onFrameAnalyzed', async (result) => {
+      try {
+        console.log("[VERIFY-6] Frame received by StudentSimulator");
+        const base64Image = result.value;
+        if (!base64Image) {
+           console.error("❌ Failed Stage 6\nExact file: StudentSimulator.tsx\nExact reason: Received empty base64 string");
+           return;
+        }
+
+        const fileName = 'temp_frame.jpg';
+        let savedFile;
+        try {
+          savedFile = await Filesystem.writeFile({
+            path: fileName,
+            data: base64Image,
+            directory: Directory.Cache
+          });
+          const approxSize = Math.round(base64Image.length * 3 / 4);
+          console.log(`[VERIFY-7] Image written\nFile path: ${savedFile.uri}\nFile size: ${approxSize}`);
+        } catch (fsErr) {
+          console.error(`❌ Failed Stage 7\nExact file: StudentSimulator.tsx\nExact reason: Filesystem exception\nExact exception: ${fsErr}`);
+          return;
+        }
+
+        console.log("[VERIFY-8] ML Kit invoked");
+        let detectResult;
+        const t0 = performance.now();
+        try {
+          detectResult = await FaceDetection.processImage({
+            path: savedFile.uri,
+            performanceMode: 1, // FAST
+            enableTracking: true,
+            classificationMode: 2, // ALL (for eyes open probability)
+          });
+          const t1 = performance.now();
+          console.log(`[VERIFY-9] ML Kit response\nFaces detected: ${detectResult.faces.length}\nPlugin execution time: ${Math.round(t1 - t0)}ms`);
+        } catch (pluginErr) {
+          console.error(`❌ Failed Stage 9\nExact file: StudentSimulator.tsx\nExact reason: Plugin exception\nExact exception: ${pluginErr}`);
+          return;
+        }
 
         const faces = detectResult.faces;
+
+        const imageMetadata = await new Promise<{width: number, height: number}>((resolve) => {
+          const img = new Image();
+          img.onload = () => resolve({ width: img.width, height: img.height });
+          img.onerror = () => resolve({ width: 1000, height: 1000 });
+          img.src = `data:image/jpeg;base64,${base64Image}`;
+        });
         
         if (faces.length === 0) {
           setFaceStatus("No Face Detected");
           setFaceDetected(false);
+          resetBlinkState();
         } else if (faces.length > 1) {
           setFaceStatus("Multiple Faces Detected");
           setFaceDetected(false);
+          resetBlinkState();
         } else {
           const face = faces[0];
-          // Extremely basic out of bounds check
-          if (face.bounds && (face.bounds.left < -20 || face.bounds.top < -20)) {
-            setFaceStatus("Center Your Face");
-            setFaceDetected(false);
+          console.log("[VERIFY-10]");
+          console.log("Face Found = YES");
+          console.log("Face Count = " + faces.length);
+          console.log("Bounding Box =", face.bounds);
+          console.log("Left Eye Probability =", face.leftEyeOpenProbability);
+          console.log("Right Eye Probability =", face.rightEyeOpenProbability);
+          console.log("Head Rotation X =", face.headEulerAngleX);
+          console.log("Head Rotation Y =", face.headEulerAngleY);
+          console.log("Head Rotation Z =", face.headEulerAngleZ);
+          
+          if (face.bounds) {
+             const faceWidth = face.bounds.right - face.bounds.left;
+             const faceHeight = face.bounds.bottom - face.bounds.top;
+             
+             // 1. Margins for bounding box bleed (5%)
+             const marginX = imageMetadata.width * 0.05;
+             const marginY = imageMetadata.height * 0.05;
+             
+             // 2. Minimum acceptable face size (15% of the shortest image dimension)
+             const minFaceSize = Math.min(imageMetadata.width, imageMetadata.height) * 0.15;
+
+             // 3. Center deviations (allow face to be within 35% of the frame's center)
+             const faceCenterX = face.bounds.left + (faceWidth / 2);
+             const faceCenterY = face.bounds.top + (faceHeight / 2);
+             const maxDeviationX = imageMetadata.width * 0.35;
+             const maxDeviationY = imageMetadata.height * 0.35;
+
+             if (
+               face.bounds.left < -marginX || 
+               face.bounds.top < -marginY || 
+               face.bounds.right > imageMetadata.width + marginX || 
+               face.bounds.bottom > imageMetadata.height + marginY
+             ) {
+               setFaceStatus("Center Your Face");
+               setFaceDetected(false);
+               resetBlinkState();
+             } else if (Math.abs(faceCenterX - (imageMetadata.width / 2)) > maxDeviationX || 
+                        Math.abs(faceCenterY - (imageMetadata.height / 2)) > maxDeviationY) {
+               setFaceStatus("Center Your Face");
+               setFaceDetected(false);
+               resetBlinkState();
+             } else if (faceWidth < minFaceSize || faceHeight < minFaceSize) {
+               setFaceStatus("Move Closer");
+               setFaceDetected(false);
+               resetBlinkState();
+             } else {
+               handleValidFace(face);
+             }
           } else {
-            setFaceStatus("Face Detected");
-            setFaceDetected(true);
+             handleValidFace(face);
           }
         }
       } catch (err) {
-        // Frame analysis error (ignored for continuous loop)
+        console.warn("[Verification] ML Kit detection error", err);
       }
-    }, 800); // Analyze every 800ms
+    });
+    
+    console.log("[LISTENER-3] Listener registration completed");
+    console.log(`[LISTENER-X] detectionIntervalRef.current is non-null: ${!!detectionIntervalRef.current}`);
   };
 
-  const handleLiveImageCapture = async () => {
-    setCameraPhase("preparing");
+  const startNativeCamera = async () => {
     try {
       if (Capacitor.isNativePlatform()) {
-        const cameraPreviewOptions: CameraPreviewOptions = {
-          position: 'front',
-          parent: 'cameraPreviewBox',
-          className: 'cameraPreviewBox',
+        const box = document.getElementById('cameraPreviewBox');
+        const rect = box?.getBoundingClientRect();
+        
+        let permStatus = await CameraService.checkPermissions();
+        if (permStatus.camera !== 'granted') {
+           permStatus = await CameraService.requestPermissions();
+           if (permStatus.camera !== 'granted') {
+             setCameraPhase("idle");
+             setMessage({ type: "error", text: "Camera permission is required." });
+             return;
+           }
+        }
+
+        const cameraPreviewOptions = {
+          position: 'front' as const,
           toBack: true,
-          width: window.screen.width,
-          height: 300
+          x: rect ? Math.round(rect.left) : 0,
+          y: rect ? Math.round(rect.top) : 0,
+          width: rect ? Math.round(rect.width) : window.screen.width,
+          height: rect ? Math.round(rect.height) : 300,
+          disableAudio: true,
+          enableOpacity: false
         };
-        await CameraPreview.start(cameraPreviewOptions);
-        setCameraPhase("preview");
+
         setIsDetecting(true);
-        startFaceDetectionLoop();
+        await startFaceDetectionLoop();
+
+        console.log("[LISTENER-4] Camera start requested");
+        await CameraService.start(cameraPreviewOptions);
+        console.log("[LISTENER-5] Camera start completed");
       } else {
         // Web mock
-        setCameraPhase("preview");
         setFaceStatus("Face Detected");
         setFaceDetected(true);
       }
     } catch (err: any) {
       console.warn("Camera start failed", err);
       setCameraPhase("idle");
-      setMessage({ type: "error", text: "Camera failed to start." });
+      setMessage({ type: "error", text: err.message || "Camera failed to start." });
     }
+  };
+
+  const handleLiveImageCapture = async () => {
+    setCameraPhase("preview"); // Update React State first to mount the DOM container
+    // Allow React a cycle to mount the cameraPreviewBox so we can extract its dimensions
+    setTimeout(() => {
+      startNativeCamera();
+    }, 150);
   };
 
   const captureImageFromPreview = async () => {
     try {
       if (Capacitor.isNativePlatform()) {
-        const result = await CameraPreview.capture({ quality: 90 });
-        await CameraPreview.stop();
+  
+        console.log("[CAPTURE-1] Capture button click received");
+  
+        const result = await CameraService.capture({ quality: 90 });
+  
+        console.log("[CAPTURE-7] Native -> React Bridge (StudentSimulator.tsx received)");
+  
+        let imageData = result.value;
+  
+        // IMAGE DEBUGGING
+        console.log("[IMAGE-DEBUG] Type:", typeof imageData);
+        console.log("[IMAGE-DEBUG] Length:", imageData ? imageData.length : 0);
+        console.log(
+          "[IMAGE-DEBUG] First 50 chars:",
+          imageData ? imageData.substring(0, 50) : "EMPTY"
+        );
+        console.log(
+          "[IMAGE-DEBUG] Last 20 chars:",
+          imageData ? imageData.substring(imageData.length - 20) : "EMPTY"
+        );
+  
         if (detectionIntervalRef.current) {
-           clearInterval(detectionIntervalRef.current);
-           detectionIntervalRef.current = null;
+          if (typeof detectionIntervalRef.current === 'number') {
+            clearInterval(detectionIntervalRef.current);
+          } else if (detectionIntervalRef.current.remove) {
+            detectionIntervalRef.current.remove();
+          }
+  
+          detectionIntervalRef.current = null;
         }
+  
         setIsDetecting(false);
-        setLiveImage(`data:image/jpeg;base64,${result.value}`);
+  
+        console.log(
+          `[CAPTURE-8] React State\ncapturedImage.length: ${
+            imageData ? imageData.length : 0
+          }`
+        );
+  
+        const finalSrc = `data:image/jpeg;base64,${imageData}`;
+  
+        console.log(
+          "[CAPTURE-9] Image Rendering\nActual src value:",
+          finalSrc.substring(0, 50) + "..."
+        );
+  
+        setLiveImage(finalSrc);
+  
       } else {
+  
         // Web mock
-        setLiveImage("https://images.unsplash.com/photo-1507003211169-0a1dd7228f2d?auto=format&fit=crop&q=80&w=200");
+        setLiveImage(
+          "https://images.unsplash.com/photo-1507003211169-0a1dd7228f2d?auto=format&fit=crop&q=80&w=200"
+        );
       }
+  
       setCameraPhase("preview");
       setMessage(null);
-    } catch(err) {
-      console.error(err);
-      setMessage({ type: "error", text: "Capture failed." });
+  
+    } catch (err) {
+      console.error("[CAPTURE-ERROR]", err);
+  
+      setMessage({
+        type: "error",
+        text: "Capture failed."
+      });
     }
   };
 
   const handleRetake = async () => {
+    autoCaptureTriggeredRef.current = false;
     setLiveImage(null);
     setFaceDetected(false);
     setFaceStatus("Waiting...");
@@ -313,10 +584,28 @@ export const StudentSimulator: React.FC<StudentSimulatorProps> = ({
   };
 
   return (
-    <div className="bg-white border border-slate-200 rounded-2xl p-6 relative overflow-hidden h-full flex flex-col justify-between shadow-sm hover:border-slate-300 transition-all duration-300">
-      
+    <div className={`${cameraPhase === 'preview' ? 'bg-transparent border-transparent shadow-none' : 'bg-white border-slate-200 shadow-sm'} border rounded-2xl p-6 relative overflow-hidden h-full flex flex-col justify-between hover:border-slate-300 transition-all duration-300`}>
+      {/* 
+        CRITICAL FIX FOR CAMERA PREVIEW:
+        When the camera is active, it renders natively BEHIND the WebView.
+        We must force the app's root backgrounds to be transparent so the camera is visible.
+      */}
+      {cameraPhase === 'preview' && (
+        <style>{`
+          body, html, #root { 
+            background: transparent !important;
+            overflow: hidden !important;
+          }
+          /* Cleanly target the App.tsx root wrapper and ambient background without relying on Tailwind arbitrary classes */
+          #root > div, 
+          #root > div > .fixed.inset-0 {
+            background-color: transparent !important;
+          }
+        `}</style>
+      )}
+
       {/* Decorative mobile scanner grids */}
-      <div className="absolute top-0 right-0 w-32 h-32 bg-indigo-500/5 blur-3xl pointer-events-none rounded-full"></div>
+      <div className={`absolute top-0 right-0 w-32 h-32 bg-indigo-500/5 blur-3xl pointer-events-none rounded-full ${cameraPhase === 'preview' ? 'hidden' : ''}`}></div>
       
       <div className="space-y-5">
         <div className="flex items-center justify-between border-b border-slate-100 pb-3">
@@ -398,7 +687,7 @@ export const StudentSimulator: React.FC<StudentSimulatorProps> = ({
 
         {/* 2. Verification Pipeline */}
         <div className="space-y-4">
-          <div className="bg-white border border-slate-200 rounded-2xl p-5 space-y-6 shadow-sm">
+          <div className={`${cameraPhase === 'preview' ? 'bg-transparent' : 'bg-white'} border border-slate-200 rounded-2xl p-5 space-y-6 shadow-sm transition-colors duration-300`}>
             
             <div className="flex items-center justify-between border-b border-slate-100 pb-4">
               <h3 className="text-sm font-bold text-slate-800 uppercase tracking-wider">Verification Pipeline</h3>
@@ -416,27 +705,25 @@ export const StudentSimulator: React.FC<StudentSimulatorProps> = ({
                  <div className="flex-1 pb-4 border-b border-slate-100">
                    <div className="flex items-center justify-between">
                      <h4 className="text-sm font-bold text-slate-700">1. Authorized WiFi</h4>
-                     {renderBadge(wifiConnected ? "Verified" : "Waiting...")}
+                     {renderBadge(wifiConnected ? "Verified" : "Not Verified")}
                    </div>
                  </div>
                </div>
                
-               {/* Step 2: Live Face Capture */}
+               {/* Step 2: Camera */}
                <div className="flex items-start space-x-4">
                  <div className="mt-1">
-                   <Camera className={`w-5 h-5 ${liveImage ? 'text-emerald-500' : 'text-slate-400'}`} />
+                   <Camera className={`w-5 h-5 ${cameraPhase === 'preview' ? 'text-emerald-500' : 'text-slate-400'}`} />
                  </div>
                  <div className="flex-1 space-y-3 pb-4 border-b border-slate-100">
                    <div className="flex items-center justify-between">
-                     <h4 className="text-sm font-bold text-slate-700">2. Live Face Capture</h4>
+                     <h4 className="text-sm font-bold text-slate-700">2. Camera</h4>
                      {renderBadge(
-                       liveImage ? "Image Captured" : 
-                       cameraPhase === "preparing" ? "Camera Ready" : 
-                       "Waiting..."
+                       cameraPhase === "preview" ? "Camera Running" : "Camera Closed"
                      )}
                    </div>
                    
-                   <div className="bg-slate-50 border border-slate-200 rounded-xl p-4">
+                   <div className={`${cameraPhase === 'preview' ? 'bg-transparent' : 'bg-slate-50'} border border-slate-200 rounded-xl p-4 transition-colors duration-300`}>
                       {!liveImage ? (
                         cameraPhase === 'preview' ? (
                           <div className="flex flex-col space-y-3">
@@ -444,7 +731,8 @@ export const StudentSimulator: React.FC<StudentSimulatorProps> = ({
                             <button
                               type="button"
                               onClick={captureImageFromPreview}
-                              className="w-full py-3 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-bold transition-all shadow-sm flex items-center justify-center space-x-2 cursor-pointer"
+                              disabled={!faceDetected}
+                              className="w-full bg-indigo-600 border border-transparent text-white font-bold hover:bg-indigo-700 py-2.5 rounded-lg text-sm flex items-center justify-center space-x-2 transition-all cursor-pointer shadow-md disabled:opacity-50 disabled:cursor-not-allowed"
                             >
                               <Camera className="w-4 h-4" />
                               <span>Capture Face</span>
@@ -470,7 +758,12 @@ export const StudentSimulator: React.FC<StudentSimulatorProps> = ({
                            <span>Image Captured</span>
                          </div>
                          <div className="w-full h-40 bg-black rounded-lg overflow-hidden flex items-center justify-center">
-                           <img src={liveImage} alt="Live Face" className="h-full w-full object-cover" />
+                           <img 
+                             src={liveImage} 
+                             className="w-full h-full object-cover object-center rounded-xl" 
+                             onLoad={() => console.log("[CAPTURE-10] UI\nImage renders successfully.")}
+                             onError={(e) => console.error("❌ Failed Stage 10\nExact File: StudentSimulator.tsx\nExact Function: Image.onError\nRoot Cause: Image failed to load or decode in DOM. Likely invalid Base64 or unsupported format.")}
+                           />
                          </div>
                          <div className="flex space-x-2">
                            <button
@@ -497,14 +790,14 @@ export const StudentSimulator: React.FC<StudentSimulatorProps> = ({
                  </div>
                </div>
 
-               {/* Step 3: Face Verification */}
+               {/* Step 3: Face Detection */}
                <div className="flex items-start space-x-4">
                  <div className="mt-1">
                    <UserCheck className={`w-5 h-5 ${faceDetected ? 'text-emerald-500' : 'text-slate-400'}`} />
                  </div>
                  <div className="flex-1 pb-4 border-b border-slate-100">
                     <div className="flex items-center justify-between">
-                      <h4 className="text-sm font-bold text-slate-700">3. Face Verification</h4>
+                      <h4 className="text-sm font-bold text-slate-700">3. Face Detection</h4>
                       {renderBadge(faceStatus)}
                     </div>
                  </div>
@@ -513,49 +806,12 @@ export const StudentSimulator: React.FC<StudentSimulatorProps> = ({
                {/* Step 4: Blink Detection */}
                <div className="flex items-start space-x-4">
                  <div className="mt-1">
-                   <Eye className={`w-5 h-5 ${blinkSequenceState === 'verified' ? 'text-emerald-500' : 'text-slate-400'}`} />
+                   <Eye className="w-5 h-5 text-slate-400" />
                  </div>
-                 <div className="flex-1 space-y-3 pb-4 border-b border-slate-100">
+                 <div className="flex-1 pb-4 border-b border-slate-100">
                    <div className="flex items-center justify-between">
                      <h4 className="text-sm font-bold text-slate-700">4. Blink Detection</h4>
-                     {renderBadge(
-                       blinkSequenceState === "verified" ? "Blink Successful" :
-                       (blinkSequenceState === "ready" || blinkSequenceState === "prompt-blink") ? "Processing..." :
-                       "Waiting..."
-                     )}
-                   </div>
-                   
-                   <div className="bg-slate-50 border border-slate-200 rounded-xl p-4 flex flex-col justify-between items-center text-center relative overflow-hidden shadow-inner">
-                     {blinkSequenceState === "prompt-blink" && (
-                       <div className="absolute left-0 right-0 h-0.5 bg-red-500 shadow-lg shadow-red-500/80 animate-bounce top-0 pointer-events-none"></div>
-                     )}
-                     {blinkSequenceState === "ready" && (
-                       <div className="absolute left-0 right-0 h-0.5 bg-indigo-500 shadow-lg shadow-indigo-500/80 animate-pulse top-1/2 pointer-events-none"></div>
-                     )}
-                     <div className="flex flex-col items-center justify-center space-y-2">
-                       {blinkSequenceState === "verified" ? (
-                         <CheckCircle className="w-8 h-8 text-emerald-400 animate-scale-in" />
-                       ) : (
-                         <div className="relative">
-                           <Eye className={`w-8 h-8 ${blinkSequenceState === "prompt-blink" ? "text-red-400 scale-95" : "text-slate-400"}`} />
-                         </div>
-                       )}
-                       <p className={`text-[11px] leading-relaxed max-w-[150px] font-mono ${
-                         blinkSequenceState === "prompt-blink" ? "text-red-500 font-bold" :
-                         blinkSequenceState === "verified" ? "text-emerald-600 font-bold" : "text-slate-500"
-                       }`}>
-                         {blinkStatusText}
-                       </p>
-                     </div>
-                     <button
-                       type="button"
-                       onClick={startBlinkSequence}
-                       disabled={blinkSequenceState === "ready" || blinkSequenceState === "prompt-blink" || selectedStudent?.chancesRemaining === 0 || selectedStudent?.checkedInSession}
-                       className="w-full mt-3 bg-white border border-slate-200 text-slate-700 font-bold hover:border-indigo-500 hover:text-indigo-600 py-2 rounded-lg text-xs flex items-center justify-center space-x-1.5 transition-all cursor-pointer disabled:opacity-50 disabled:pointer-events-none shadow-sm"
-                     >
-                       <RefreshCw className="w-3.5 h-3.5" />
-                       <span>Perform Blink Test</span>
-                     </button>
+                     {renderBadge("Waiting for Next Phase")}
                    </div>
                  </div>
                </div>
@@ -563,17 +819,12 @@ export const StudentSimulator: React.FC<StudentSimulatorProps> = ({
                {/* Step 5: Attendance */}
                <div className="flex items-start space-x-4">
                  <div className="mt-1">
-                   <ShieldCheck className={`w-5 h-5 ${selectedStudent?.checkedInSession ? 'text-emerald-500' : 'text-slate-400'}`} />
+                   <ShieldCheck className="w-5 h-5 text-slate-400" />
                  </div>
                  <div className="flex-1">
                    <div className="flex items-center justify-between">
                      <h4 className="text-sm font-bold text-slate-700">5. Attendance</h4>
-                     {renderBadge(
-                       selectedStudent?.checkedInSession ? "Attendance Marked" :
-                       isLoading ? "Processing..." :
-                       message?.type === "error" ? "Attendance Failed" :
-                       "Waiting..."
-                     )}
+                     {renderBadge("Pending Verification")}
                    </div>
                  </div>
                </div>
